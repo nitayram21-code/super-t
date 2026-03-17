@@ -89,9 +89,11 @@ const P = {
   x: 150, y: 380, w: 34, h: 54,
   vx: 0, vy: 0,
   onGround: false, facing: 1,
-  inv: 0,  // invincibility frames
+  inv: 0,
   dead: false,
   deathVy: 0,
+  coyote: 0,    // frames since left ground (for late jump)
+  jumpBuf: 0,   // frames since jump pressed (buffer landing)
 };
 
 // ─── Level Data ───────────────────────────────────────────────────────────────
@@ -178,26 +180,46 @@ function collide(a, plats) {
 }
 
 function updatePlayer() {
-  const speed = 4.5 + level * 0.3;
-  if (K['ArrowLeft'] || K['KeyA'] || touchLeft)  { P.vx = -speed; P.facing = -1; }
-  else if (K['ArrowRight'] || K['KeyD'] || touchRight) { P.vx = speed; P.facing = 1; }
-  else P.vx *= 0.75;
+  const topSpeed = 5.5 + level * 0.3;
+  const accel    = P.onGround ? 1.1 : 0.55;   // slower air control
+  const friction = P.onGround ? 0.72 : 0.92;  // ground stops faster, air coasts
 
-  if ((K['ArrowUp'] || K['Space'] || K['KeyW'] || touchJump) && P.onGround) {
-    P.vy = -(13 + level * 0.4);
-    P.onGround = false;
+  const leftHeld  = K['ArrowLeft']  || K['KeyA'] || touchLeft;
+  const rightHeld = K['ArrowRight'] || K['KeyD'] || touchRight;
+  const jumpHeld  = K['ArrowUp']    || K['Space'] || K['KeyW'] || touchJump;
+
+  if (leftHeld)       { P.vx = Math.max(P.vx - accel, -topSpeed); P.facing = -1; }
+  else if (rightHeld) { P.vx = Math.min(P.vx + accel,  topSpeed); P.facing =  1; }
+  else                { P.vx *= friction; if (Math.abs(P.vx) < 0.15) P.vx = 0; }
+
+  // Jump buffer – store press for 10 frames so you don't have to be pixel-perfect
+  if (jumpHeld) P.jumpBuf = 10;
+  else if (P.jumpBuf > 0) P.jumpBuf--;
+
+  // Coyote time – can jump 8 frames after walking off an edge
+  if (P.onGround) P.coyote = 8;
+  else if (P.coyote > 0) P.coyote--;
+
+  if (P.jumpBuf > 0 && P.coyote > 0) {
+    P.vy = -(13.5 + level * 0.35);
+    P.coyote = 0;
+    P.jumpBuf = 0;
     playJump();
   }
 
+  // Variable jump height – release early for a shorter hop
+  if (!jumpHeld && P.vy < -6) P.vy += 1.2;
+
   P.vy = Math.min(P.vy + G, 16);
-  P.vx = Math.max(-9, Math.min(9, P.vx));
+  P.vx = Math.max(-10, Math.min(10, P.vx));
   P.x += P.vx; P.y += P.vy;
 
   collide(P, platforms);
 
-  // Camera
+  // Smooth camera with lerp
   const target = P.x - W * 0.35;
-  worldX = Math.max(0, Math.min(levelWidth - W, target));
+  const clampedTarget = Math.max(0, Math.min(levelWidth - W, target));
+  worldX += (clampedTarget - worldX) * 0.12;
 
   // Clamp x
   P.x = Math.max(worldX, P.x);
