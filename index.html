@@ -1,0 +1,762 @@
+<!DOCTYPE html>
+<html lang="he">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SUPER T ⭐</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body {
+  background: #0d0015;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  font-family: Arial, sans-serif;
+  overflow: hidden;
+  user-select: none;
+}
+canvas {
+  display: block;
+  max-width: 100vw;
+  max-height: 100vh;
+  border: 3px solid #ff69b4;
+  box-shadow: 0 0 40px #ff00aa, 0 0 80px #660044;
+}
+#controls {
+  color: #aa88aa;
+  font-size: 13px;
+  margin-top: 8px;
+  direction: rtl;
+}
+</style>
+</head>
+<body>
+<canvas id="c" width="900" height="500"></canvas>
+<div id="controls">חצים / WASD = תנועה &nbsp;|&nbsp; Space / W = קפיצה</div>
+<script>
+const C = document.getElementById('c');
+const ctx = C.getContext('2d');
+const W = 900, H = 500;
+
+// ─── Audio ───────────────────────────────────────────────────────────────────
+let AC;
+function getAC() {
+  if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+  return AC;
+}
+function beep(freq, type, dur, vol = 0.25) {
+  try {
+    const ac = getAC();
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.connect(g); g.connect(ac.destination);
+    o.type = type; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    o.start(); o.stop(ac.currentTime + dur);
+  } catch(e) {}
+}
+function playJump()    { beep(400, 'square', 0.1); }
+function playPickup()  { beep(660, 'sine', 0.08); beep(880, 'sine', 0.12); }
+function playHurt()    { beep(120, 'sawtooth', 0.4); }
+function playWin()     { [523,659,784,1047].forEach((f,i) => setTimeout(()=>beep(f,'sine',0.3,0.3),i*120)); }
+
+// ─── Input ───────────────────────────────────────────────────────────────────
+const K = {};
+window.addEventListener('keydown', e => {
+  K[e.code] = true;
+  if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.code)) e.preventDefault();
+});
+window.addEventListener('keyup', e => { K[e.code] = false; });
+
+// Touch controls
+let touchLeft = false, touchRight = false, touchJump = false;
+function addTouch(id, setter) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.addEventListener('touchstart', e => { e.preventDefault(); setter(true); }, {passive:false});
+  el.addEventListener('touchend', e => { e.preventDefault(); setter(false); }, {passive:false});
+}
+
+// ─── Game State ───────────────────────────────────────────────────────────────
+let state = 'title'; // title | playing | dead | gameover | win
+let score = 0, lives = 3, level = 1, frame = 0;
+let worldX = 0, levelWidth = 4000;
+
+// ─── Player ──────────────────────────────────────────────────────────────────
+const P = {
+  x: 150, y: 380, w: 34, h: 54,
+  vx: 0, vy: 0,
+  onGround: false, facing: 1,
+  inv: 0,  // invincibility frames
+  dead: false,
+  deathVy: 0,
+};
+
+// ─── Level Data ───────────────────────────────────────────────────────────────
+let platforms = [], enemies = [], items = [];
+let got = { groom: false, dress: false, wine: false };
+
+function makeLevel(lvl) {
+  worldX = 0;
+  platforms = [];
+  enemies = [];
+  items = [];
+  got = { groom: false, dress: false, wine: false };
+
+  // Ground
+  platforms.push({ x: 0, y: 460, w: levelWidth, h: 40 });
+
+  // Gap zones (no ground) for challenge
+  const gaps = [];
+  for (let i = 0; i < 4 + lvl; i++) {
+    gaps.push(500 + i * 600 + Math.random() * 200);
+  }
+
+  // Floating platforms – random but playable
+  const seed = lvl * 1000;
+  const numPlats = 28 + lvl * 6;
+  let lastX = 200;
+  for (let i = 0; i < numPlats; i++) {
+    const pw = 80 + ((seed + i * 137) % 80);
+    const ph = 18;
+    lastX += 80 + (i * 83) % 130;
+    if (lastX > levelWidth - 200) break;
+    const py = 180 + (i * 97) % 220;
+    platforms.push({ x: lastX, y: py, w: pw, h: ph });
+  }
+
+  // 3 collectibles on reachable platforms
+  const cands = platforms.filter(p => p.h < 30 && p.x > 400 && p.x < levelWidth - 300);
+  const picks = [];
+  const step = Math.floor(cands.length / 3);
+  [0, 1, 2].forEach(i => {
+    const p = cands[step * i + Math.floor(step * 0.4)] || cands[i * 3 + 1];
+    if (p) picks.push(p);
+  });
+
+  const types = ['groom', 'dress', 'wine'];
+  picks.forEach((p, i) => {
+    items.push({ x: p.x + p.w / 2, y: p.y - 35, type: types[i], bob: i * 2, collected: false });
+  });
+
+  // Enemies – more and faster per level
+  const spd = 1.8 + lvl * 0.5;
+  const num = 4 + lvl * 3;
+  for (let i = 0; i < num; i++) {
+    enemies.push({
+      x: 500 + i * (levelWidth / num),
+      y: 400, w: 48, h: 48,
+      vx: (i % 2 === 0 ? -1 : 1) * spd,
+      vy: 0, onGround: false, anim: 0,
+    });
+  }
+}
+
+// ─── Physics ──────────────────────────────────────────────────────────────────
+const G = 0.55;
+
+function collide(a, plats) {
+  a.onGround = false;
+  for (const p of plats) {
+    if (a.x + a.w <= p.x || a.x >= p.x + p.w) continue;
+    // Landing on top
+    if (a.vy >= 0 && a.y + a.h > p.y && a.y + a.h < p.y + p.h + 14 && a.y < p.y) {
+      a.y = p.y - a.h; a.vy = 0; a.onGround = true;
+    }
+    // Hitting head on bottom
+    if (a.vy < 0 && a.y > p.y && a.y < p.y + p.h && a.y + a.h > p.y + p.h) {
+      a.vy = 0; a.y = p.y + p.h;
+    }
+    // Side collision
+    if (a.onGround || (a.y + a.h > p.y + 5 && a.y < p.y + p.h - 5)) {
+      if (a.vx > 0 && a.x + a.w > p.x && a.x < p.x) { a.x = p.x - a.w; a.vx = 0; }
+      if (a.vx < 0 && a.x < p.x + p.w && a.x + a.w > p.x + p.w) { a.x = p.x + p.w; a.vx = 0; }
+    }
+  }
+}
+
+function updatePlayer() {
+  const speed = 4.5 + level * 0.3;
+  if (K['ArrowLeft'] || K['KeyA'] || touchLeft)  { P.vx = -speed; P.facing = -1; }
+  else if (K['ArrowRight'] || K['KeyD'] || touchRight) { P.vx = speed; P.facing = 1; }
+  else P.vx *= 0.75;
+
+  if ((K['ArrowUp'] || K['Space'] || K['KeyW'] || touchJump) && P.onGround) {
+    P.vy = -(13 + level * 0.4);
+    P.onGround = false;
+    playJump();
+  }
+
+  P.vy = Math.min(P.vy + G, 16);
+  P.vx = Math.max(-9, Math.min(9, P.vx));
+  P.x += P.vx; P.y += P.vy;
+
+  collide(P, platforms);
+
+  // Camera
+  const target = P.x - W * 0.35;
+  worldX = Math.max(0, Math.min(levelWidth - W, target));
+
+  // Clamp x
+  P.x = Math.max(worldX, P.x);
+
+  // Fall death
+  if (P.y > H + 80) die();
+
+  if (P.inv > 0) P.inv--;
+}
+
+function updateEnemies() {
+  for (const e of enemies) {
+    e.vy = Math.min(e.vy + G, 14);
+    e.x += e.vx; e.y += e.vy;
+    collide(e, platforms);
+    e.anim = (frame % 28 < 14) ? 0 : 1;
+
+    if (e.x < 10) e.vx = Math.abs(e.vx);
+    if (e.x > levelWidth - 60) e.vx = -Math.abs(e.vx);
+
+    // Enemy-player hit
+    if (P.inv <= 0) {
+      if (P.x < e.x + e.w && P.x + P.w > e.x && P.y < e.y + e.h && P.y + P.h > e.y) {
+        die();
+      }
+    }
+  }
+}
+
+function updateItems() {
+  for (const it of items) {
+    if (it.collected) continue;
+    it.bob += 0.06;
+    const iy = it.y + Math.sin(it.bob) * 6;
+    if (P.x < it.x + 22 && P.x + P.w > it.x - 22 && P.y < iy + 22 && P.y + P.h > iy - 22) {
+      it.collected = true; got[it.type] = true; score += 150 * level;
+      playPickup();
+      if (got.groom && got.dress && got.wine) {
+        setTimeout(() => {
+          if (level >= 3) { state = 'win'; playWin(); }
+          else { level++; makeLevel(level); P.x = 150; P.y = 350; P.vx = 0; P.vy = 0; }
+        }, 800);
+      }
+    }
+  }
+}
+
+function die() {
+  lives--;
+  playHurt();
+  if (lives <= 0) { state = 'gameover'; }
+  else {
+    P.x = 150; P.y = 350; P.vx = 0; P.vy = 0; P.inv = 150;
+  }
+}
+
+// ─── Drawing ─────────────────────────────────────────────────────────────────
+
+function drawBG() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#12002a');
+  g.addColorStop(0.7, '#200040');
+  g.addColorStop(1, '#0d0015');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+  // Stars
+  for (let i = 0; i < 60; i++) {
+    const sx = ((i * 137.5 + worldX * 0.08) % W + W) % W;
+    const sy = (i * 73.7) % (H * 0.55);
+    const bri = 0.3 + 0.5 * Math.sin(frame * 0.04 + i);
+    ctx.fillStyle = `rgba(255,255,255,${bri})`;
+    ctx.fillRect(sx, sy, i % 5 === 0 ? 2 : 1, i % 5 === 0 ? 2 : 1);
+  }
+
+  // City silhouette (parallax at 0.25x)
+  const bdata = [
+    [0,340,55,160],[60,300,50,200],[115,260,75,240],[195,310,45,190],
+    [245,280,65,220],[315,240,90,260],[410,270,70,230],[485,300,55,200],
+    [545,250,80,250],[630,280,60,220],[695,310,50,190],[750,260,85,240],[840,300,65,200],
+  ];
+  ctx.fillStyle = '#1e0840';
+  bdata.forEach(([bx, by, bw, bh]) => {
+    const dx = ((bx - worldX * 0.22) % (W + 100) + W + 100) % (W + 100) - 50;
+    ctx.fillRect(dx, by, bw, bh);
+    // Windows
+    for (let wx = dx + 6; wx < dx + bw - 4; wx += 13) {
+      for (let wy = by + 12; wy < by + bh - 8; wy += 18) {
+        const on = ((wx + wy + frame * 0) % 7) < 5;
+        if (on) { ctx.fillStyle = '#ffdd44'; ctx.fillRect(wx, wy, 7, 9); ctx.fillStyle = '#1e0840'; }
+      }
+    }
+  });
+}
+
+function drawPlatform(p) {
+  const px = p.x - worldX;
+  if (px + p.w < 0 || px > W) return;
+  if (p.h > 30) {
+    // Ground
+    const g = ctx.createLinearGradient(0, p.y, 0, p.y + p.h);
+    g.addColorStop(0, '#5a8a60');
+    g.addColorStop(0.25, '#4a7a50');
+    g.addColorStop(1, '#2a4a30');
+    ctx.fillStyle = g; ctx.fillRect(px, p.y, p.w, p.h);
+    ctx.fillStyle = '#7acc7a'; ctx.fillRect(px, p.y, p.w, 7);
+    // Dirt detail
+    ctx.fillStyle = '#3a6040';
+    for (let i = 0; i < p.w; i += 60) ctx.fillRect(px + i + 10, p.y + 12, 20, 3);
+  } else {
+    // Floating bricks
+    const bw = 38;
+    for (let i = 0; i * bw < p.w; i++) {
+      const bx = px + i * bw;
+      ctx.fillStyle = i % 2 === 0 ? '#9b6e28' : '#875e20';
+      ctx.fillRect(bx, p.y, Math.min(bw - 2, p.w - i * bw), p.h);
+      ctx.fillStyle = '#c89040';
+      ctx.fillRect(bx, p.y, Math.min(bw - 2, p.w - i * bw), 4);
+      ctx.fillStyle = '#6b4410';
+      ctx.fillRect(bx, p.y + p.h - 4, Math.min(bw - 2, p.w - i * bw), 3);
+    }
+  }
+}
+
+function drawChar() {
+  const px = Math.round(P.x - worldX);
+  const py = Math.round(P.y);
+  const blink = P.inv > 0 && Math.floor(frame / 5) % 2 === 0;
+  if (blink) return;
+
+  ctx.save();
+  ctx.translate(px + P.w / 2, py + P.h);
+  if (P.facing === -1) ctx.scale(-1, 1);
+
+  const walk = Math.sin(frame * 0.3) * 4;
+  const inAir = !P.onGround;
+  const moving = Math.abs(P.vx) > 0.5;
+
+  // — Feet / Shoes —
+  ctx.fillStyle = '#111';
+  ctx.fillRect(-15, -5, 12, 7);  // left shoe
+  ctx.fillRect(3,   -5, 12, 7);  // right shoe
+
+  // — Legs —
+  ctx.fillStyle = '#c090b0'; // pants
+  if (inAir) {
+    ctx.fillRect(-14, -24, 11, 20);
+    ctx.fillRect(3,   -24, 11, 18);
+  } else if (moving) {
+    ctx.save();
+    ctx.translate(-8, -14);  ctx.rotate(walk * 0.04);
+    ctx.fillRect(-6, 0, 11, 16); ctx.restore();
+    ctx.save();
+    ctx.translate(8, -14);   ctx.rotate(-walk * 0.04);
+    ctx.fillRect(-5, 0, 11, 16); ctx.restore();
+  } else {
+    ctx.fillRect(-14, -24, 11, 20);
+    ctx.fillRect(3,   -24, 11, 20);
+  }
+
+  // — Body: crop top (blush/nude) —
+  ctx.fillStyle = '#e8c4b8';
+  ctx.fillRect(-14, -42, 28, 19);
+  // Neckline V
+  ctx.fillStyle = '#f0c8b8';
+  ctx.beginPath();
+  ctx.moveTo(-6, -42); ctx.lineTo(0, -33); ctx.lineTo(6, -42); ctx.closePath(); ctx.fill();
+
+  // — Arms —
+  const armSwing = moving ? walk * 0.5 : 0;
+  ctx.fillStyle = '#f0c4a0';
+  // Left arm
+  ctx.save(); ctx.translate(-14, -40);
+  ctx.rotate(-armSwing * 0.03);
+  ctx.fillRect(-7, 0, 8, 24); ctx.restore();
+  // Right arm
+  ctx.save(); ctx.translate(14, -40);
+  ctx.rotate(armSwing * 0.03);
+  ctx.fillRect(-1, 0, 8, 24); ctx.restore();
+
+  // — Tattoo left arm (turtle/bird outline) —
+  ctx.strokeStyle = '#2a0a1a'; ctx.lineWidth = 1.2;
+  ctx.save(); ctx.translate(-17, -30);
+  ctx.beginPath(); ctx.ellipse(0, 0, 4, 5, -0.4, 0, Math.PI*2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-4, -3); ctx.lineTo(-8, -8); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(4, -3);  ctx.lineTo(7, -7); ctx.stroke();
+  ctx.restore();
+
+  // — Tattoo right arm (leaf/botanical) —
+  ctx.save(); ctx.translate(18, -28);
+  ctx.beginPath(); ctx.ellipse(0, 0, 5, 7, 0.3, 0, Math.PI*2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-4, 3); ctx.lineTo(-2, 8); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(4, 2);  ctx.lineTo(5, 8); ctx.stroke();
+  ctx.restore();
+
+  // — Belly tattoo (triangle) —
+  ctx.save(); ctx.translate(0, -22);
+  ctx.beginPath(); ctx.moveTo(0, -7); ctx.lineTo(-5, 5); ctx.lineTo(5, 5); ctx.closePath(); ctx.stroke();
+  ctx.restore();
+
+  // — Choker —
+  ctx.strokeStyle = '#a0a0b0'; ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.moveTo(-11, -44); ctx.lineTo(11, -44); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-11, -42); ctx.lineTo(11, -42); ctx.stroke();
+
+  // — Head —
+  ctx.fillStyle = '#f0c4a0';
+  ctx.fillRect(-11, -62, 22, 21);
+
+  // — Hair (dark, slicked back) —
+  ctx.fillStyle = '#100a10';
+  ctx.fillRect(-12, -70, 24, 12); // top
+  ctx.fillRect(-13, -65, 4, 26);  // left side long
+  ctx.fillRect(9,   -65, 4, 24);  // right side
+
+  // — Eyes (half-lidded) —
+  ctx.fillStyle = '#1a0a10';
+  ctx.fillRect(-7, -54, 5, 3);
+  ctx.fillRect(2,  -54, 5, 3);
+  // Eyelids (heavy)
+  ctx.fillStyle = '#3a7060'; // green eyeshadow
+  ctx.fillRect(-7, -56, 5, 2);
+  ctx.fillRect(2,  -56, 5, 2);
+
+  // — Nose ring —
+  ctx.strokeStyle = '#c8c8d0'; ctx.lineWidth = 1.2;
+  ctx.beginPath(); ctx.arc(0, -49, 2.5, Math.PI, 0, false); ctx.stroke();
+
+  // — Earrings —
+  ctx.strokeStyle = '#c8c8c8'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(-13, -57, 4, 0, Math.PI*2); ctx.stroke();
+  ctx.beginPath(); ctx.arc(13,  -57, 4, 0, Math.PI*2); ctx.stroke();
+
+  ctx.restore();
+}
+
+function drawEnemy(e) {
+  const ex = e.x - worldX;
+  if (ex + e.w < -60 || ex > W + 60) return;
+  const cx = ex + e.w / 2, cy = e.y + e.h / 2;
+  const r = e.w / 2;
+  const spin = frame * 0.04 * Math.sign(e.vx);
+
+  // White circle (logo background)
+  ctx.fillStyle = 'white';
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI*2); ctx.fill();
+
+  // Shadow under
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.beginPath(); ctx.ellipse(cx, e.y + e.h + 3, r * 0.7, 5, 0, 0, Math.PI*2); ctx.fill();
+
+  // Colorful firework spokes (Tel Aviv logo style)
+  const palette = ['#e63946','#f4a261','#2a9d8f','#4361ee','#7209b7','#f72585','#06d6a0','#ffbe0b'];
+  const numSpokes = 10;
+  for (let i = 0; i < numSpokes; i++) {
+    const angle = spin + (i / numSpokes) * Math.PI * 2;
+    const len1 = r * 0.35, len2 = r * 0.72;
+    const col = palette[i % palette.length];
+    ctx.strokeStyle = col; ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(angle) * len1, cy + Math.sin(angle) * len1);
+    ctx.lineTo(cx + Math.cos(angle) * len2, cy + Math.sin(angle) * len2);
+    ctx.stroke();
+    // Dot at end
+    ctx.fillStyle = col;
+    ctx.beginPath(); ctx.arc(cx + Math.cos(angle) * len2, cy + Math.sin(angle) * len2, 4, 0, Math.PI*2); ctx.fill();
+  }
+
+  // City symbol (small building outline in center)
+  ctx.fillStyle = '#003399';
+  ctx.fillRect(cx - 10, cy - 10, 20, 16);
+  ctx.fillStyle = '#ffd700';
+  ctx.beginPath(); ctx.moveTo(cx, cy - 14); ctx.lineTo(cx - 10, cy - 10); ctx.lineTo(cx + 10, cy - 10); ctx.closePath(); ctx.fill();
+
+  // Hebrew text
+  ctx.fillStyle = '#003399';
+  ctx.font = 'bold 8px Arial'; ctx.textAlign = 'center';
+  ctx.fillText('ת"א', cx, cy + 8);
+
+  // Angry red eyes on logo (comedic)
+  ctx.fillStyle = '#cc0000';
+  ctx.fillRect(cx - 10, cy - 3, 6, 4);
+  ctx.fillRect(cx + 4,  cy - 3, 6, 4);
+  ctx.fillStyle = 'white';
+  ctx.fillRect(cx - 9, cy - 3, 2, 2);
+  ctx.fillRect(cx + 5, cy - 3, 2, 2);
+}
+
+function drawItem(it) {
+  if (it.collected) return;
+  const ix = it.x - worldX;
+  if (ix < -60 || ix > W + 60) return;
+  const iy = it.y + Math.sin(it.bob) * 7;
+
+  // Glow
+  const glowColors = { groom: '#4488ff', dress: '#ff88cc', wine: '#cc2244' };
+  ctx.shadowColor = glowColors[it.type]; ctx.shadowBlur = 18;
+
+  ctx.save(); ctx.translate(ix, iy);
+
+  switch (it.type) {
+    case 'groom': {
+      // Tuxedo groom figure
+      // Body
+      ctx.fillStyle = '#111122';
+      ctx.fillRect(-10, -12, 20, 22);
+      // White shirt front
+      ctx.fillStyle = 'white';
+      ctx.fillRect(-4, -12, 8, 10);
+      // Bowtie
+      ctx.fillStyle = '#cc0000';
+      ctx.beginPath(); ctx.moveTo(-5, -9); ctx.lineTo(0, -6); ctx.lineTo(-5, -3); ctx.closePath(); ctx.fill();
+      ctx.beginPath(); ctx.moveTo(5, -9);  ctx.lineTo(0, -6); ctx.lineTo(5, -3);  ctx.closePath(); ctx.fill();
+      // Legs
+      ctx.fillStyle = '#111122';
+      ctx.fillRect(-9, 10, 8, 12); ctx.fillRect(1, 10, 8, 12);
+      // Shoes
+      ctx.fillStyle = '#111'; ctx.fillRect(-10, 19, 9, 5); ctx.fillRect(1, 19, 9, 5);
+      // Head
+      ctx.fillStyle = '#f0c8a0';
+      ctx.fillRect(-8, -26, 16, 16);
+      // Hair
+      ctx.fillStyle = '#333'; ctx.fillRect(-8, -28, 16, 6);
+      // Top hat
+      ctx.fillStyle = '#111'; ctx.fillRect(-10, -34, 20, 4); ctx.fillRect(-8, -50, 16, 17);
+      // Eyes
+      ctx.fillStyle = '#222'; ctx.fillRect(-5, -19, 3, 3); ctx.fillRect(2, -19, 3, 3);
+      // Smile
+      ctx.strokeStyle = '#555'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(0, -14, 4, 0.1, Math.PI - 0.1); ctx.stroke();
+      break;
+    }
+    case 'dress': {
+      // Wedding dress
+      ctx.fillStyle = '#fff8fc';
+      // Bodice
+      ctx.fillRect(-10, -30, 20, 14);
+      // V neckline
+      ctx.fillStyle = '#f0e8f0';
+      ctx.beginPath(); ctx.moveTo(-7, -30); ctx.lineTo(0, -22); ctx.lineTo(7, -30); ctx.closePath(); ctx.fill();
+      // Skirt (wide triangle)
+      ctx.fillStyle = '#fff8fc';
+      ctx.beginPath();
+      ctx.moveTo(-10, -16);
+      ctx.lineTo(10, -16);
+      ctx.lineTo(22, 20);
+      ctx.lineTo(-22, 20);
+      ctx.closePath(); ctx.fill();
+      // Lace trim
+      ctx.strokeStyle = '#f0c0e0'; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(-22, 20); ctx.lineTo(22, 20); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(-16, 8); ctx.lineTo(16, 8); ctx.stroke();
+      // Bow
+      ctx.fillStyle = '#ffb6c1';
+      ctx.fillRect(-14, -33, 10, 5); ctx.fillRect(4, -33, 10, 5);
+      ctx.fillRect(-3, -34, 6, 7);
+      // Sparkles
+      ctx.fillStyle = '#ffd700';
+      ctx.font = '14px Arial'; ctx.textAlign = 'center';
+      ctx.fillText('✨', 0, -44);
+      break;
+    }
+    case 'wine': {
+      // Wine glass
+      // Wine (red, inside glass)
+      ctx.fillStyle = 'rgba(160, 0, 50, 0.85)';
+      ctx.beginPath();
+      ctx.moveTo(-9, -22); ctx.lineTo(-7, -8); ctx.lineTo(7, -8); ctx.lineTo(9, -22);
+      ctx.closePath(); ctx.fill();
+      // Glass outline
+      ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-10, -24); ctx.lineTo(-7, -8);
+      ctx.lineTo(7, -8);   ctx.lineTo(10, -24);
+      ctx.stroke();
+      // Rim
+      ctx.beginPath(); ctx.moveTo(-11, -24); ctx.lineTo(11, -24); ctx.stroke();
+      // Stem
+      ctx.fillStyle = 'rgba(255,255,255,0.7)';
+      ctx.fillRect(-1, -8, 2, 14);
+      // Base
+      ctx.fillRect(-9, 6, 18, 3);
+      // Shine
+      ctx.fillStyle = 'rgba(255,255,255,0.4)';
+      ctx.fillRect(-8, -23, 3, 10);
+      // Bubbles
+      ctx.fillStyle = 'rgba(255,180,180,0.8)';
+      ctx.beginPath(); ctx.arc(-3, -15, 1.5, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(2, -19, 1,   0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(0, -12, 1.2, 0, Math.PI*2); ctx.fill();
+      break;
+    }
+  }
+  ctx.restore();
+  ctx.shadowBlur = 0;
+}
+
+function drawHUD() {
+  // Score box
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(8, 8, 150, 65);
+  ctx.fillStyle = '#ffd700';
+  ctx.font = 'bold 18px Arial'; ctx.textAlign = 'left';
+  ctx.fillText(`★ ${score}`, 18, 30);
+  ctx.fillStyle = '#ff6699';
+  ctx.fillText(`♥ ${lives}`, 18, 52);
+  ctx.fillStyle = '#aaffaa';
+  ctx.fillText(`שלב ${level}/3`, 75, 52);
+
+  // Collectibles tracker
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(W - 180, 8, 172, 75);
+
+  const track = [
+    { key:'groom', label:'🤵', name:'חתן' },
+    { key:'dress', label:'👰', name:'שמלה' },
+    { key:'wine',  label:'🍷', name:'יין' },
+  ];
+  ctx.font = '16px Arial'; ctx.textAlign = 'right';
+  track.forEach((t, i) => {
+    ctx.globalAlpha = got[t.key] ? 1 : 0.35;
+    ctx.fillStyle = got[t.key] ? '#ffd700' : '#aaaaaa';
+    ctx.fillText(`${t.label} ${t.name} ${got[t.key] ? '✓' : ''}`, W - 14, 30 + i * 22);
+  });
+  ctx.globalAlpha = 1;
+}
+
+// ─── Screens ─────────────────────────────────────────────────────────────────
+
+function drawTitle() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0d001a'); g.addColorStop(1, '#2a0050');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+
+  // Animated sparkles
+  for (let i = 0; i < 80; i++) {
+    const sx = ((i * 97.5 + frame * 0.5) % W + W) % W;
+    const sy = (i * 61.2) % H;
+    const a = 0.2 + 0.6 * Math.abs(Math.sin(frame * 0.05 + i));
+    ctx.fillStyle = `rgba(255,200,255,${a})`;
+    ctx.fillRect(sx, sy, 2, 2);
+  }
+
+  ctx.textAlign = 'center';
+  const ty = 130 + Math.sin(frame * 0.04) * 7;
+
+  // Title shadow layers
+  ctx.font = 'bold 88px Impact';
+  ctx.fillStyle = '#550033'; ctx.fillText('⭐ SUPER T ⭐', W/2+5, ty+5);
+  ctx.fillStyle = '#cc0077'; ctx.fillText('⭐ SUPER T ⭐', W/2+2, ty+2);
+  ctx.fillStyle = '#ff66bb'; ctx.fillText('⭐ SUPER T ⭐', W/2, ty);
+
+  // Subtitle
+  ctx.font = 'bold 22px Arial';
+  ctx.fillStyle = '#ffd700';
+  ctx.fillText('!אספי את החתן, השמלה ויין ❤️', W/2, ty + 70);
+  ctx.fillStyle = '#ff9999';
+  ctx.fillText('!וברחי מסמל עיריית תל אביב 🏃‍♀️', W/2, ty + 98);
+
+  ctx.font = '17px Arial'; ctx.fillStyle = '#ccaacc';
+  ctx.fillText('חצים / WASD לתנועה  |  Space / W לקפיצה', W/2, ty + 135);
+
+  if (Math.floor(frame / 28) % 2 === 0) {
+    ctx.font = 'bold 26px Arial'; ctx.fillStyle = '#ffe066';
+    ctx.fillText('לחץ ENTER להתחיל! 🎮', W/2, ty + 180);
+  }
+
+  // Draw mini collectibles as preview
+  const previewItems = [
+    { x: W/2 - 100, y: ty + 235, type:'groom', bob: frame * 0.05, collected:false },
+    { x: W/2,       y: ty + 235, type:'dress', bob: frame * 0.05 + 1, collected:false },
+    { x: W/2 + 100, y: ty + 235, type:'wine',  bob: frame * 0.05 + 2, collected:false },
+  ];
+  // Save worldX
+  const savedWX = worldX; worldX = 0;
+  previewItems.forEach(it => drawItem(it));
+  worldX = savedWX;
+}
+
+function drawGameOver() {
+  drawBG();
+  ctx.fillStyle = 'rgba(0,0,0,0.72)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 72px Impact';
+  ctx.fillStyle = '#ff2200'; ctx.fillText('GAME OVER', W/2+3, H/2-20+3);
+  ctx.fillStyle = '#ff6644'; ctx.fillText('GAME OVER', W/2, H/2-20);
+  ctx.font = 'bold 26px Arial'; ctx.fillStyle = '#fff';
+  ctx.fillText(`ניקוד: ${score}`, W/2, H/2 + 30);
+  if (Math.floor(frame/30) % 2 === 0) {
+    ctx.fillStyle = '#ffd700';
+    ctx.fillText('לחץ ENTER לנסות שוב', W/2, H/2 + 75);
+  }
+}
+
+function drawWin() {
+  drawBG();
+  // Confetti rain
+  const confC = ['#ff69b4','#ffd700','#00fa9a','#ff4500','#4169e1','#ff1493'];
+  for (let i = 0; i < 35; i++) {
+    const cx2 = ((i * 137 + frame * (2 + i % 3)) % W + W) % W;
+    const cy2 = (frame * 1.5 + i * 67) % H;
+    ctx.fillStyle = confC[i % confC.length];
+    ctx.save(); ctx.translate(cx2, cy2);
+    ctx.rotate(frame * 0.1 + i); ctx.fillRect(-5, -5, 10, 5); ctx.restore();
+  }
+  ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(W/4, H/4-20, W/2, H/2);
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 52px Impact'; ctx.fillStyle = '#ffd700';
+  ctx.fillText('🎊 ניצחת! 🎊', W/2, H/2 - 40);
+  ctx.font = 'bold 26px Arial'; ctx.fillStyle = '#ffffff';
+  ctx.fillText('מזל טוב! אספת הכל! 👰🤵🍷', W/2, H/2 + 5);
+  ctx.fillText(`ניקוד סופי: ${score}`, W/2, H/2 + 42);
+  if (Math.floor(frame/30) % 2 === 0) {
+    ctx.fillStyle = '#ff69b4';
+    ctx.font = 'bold 22px Arial';
+    ctx.fillText('לחץ ENTER לשחק שוב', W/2, H/2 + 82);
+  }
+}
+
+// ─── Main Loop ────────────────────────────────────────────────────────────────
+
+function handleMenu() {
+  if (K['Enter']) {
+    K['Enter'] = false;
+    if (state === 'title') {
+      state = 'playing'; level = 1; score = 0; lives = 3;
+      makeLevel(1); P.x = 150; P.y = 350; P.vx = 0; P.vy = 0; P.inv = 0;
+    } else if (state === 'gameover' || state === 'win') {
+      state = 'title'; frame = 0;
+    }
+  }
+}
+
+function loop() {
+  frame++;
+  handleMenu();
+
+  if (state === 'playing') {
+    updatePlayer();
+    updateEnemies();
+    updateItems();
+    drawBG();
+    platforms.forEach(drawPlatform);
+    items.forEach(drawItem);
+    enemies.forEach(drawEnemy);
+    drawChar();
+    drawHUD();
+  } else if (state === 'title') {
+    drawTitle();
+  } else if (state === 'gameover') {
+    drawGameOver();
+  } else if (state === 'win') {
+    drawWin();
+  }
+
+  requestAnimationFrame(loop);
+}
+
+makeLevel(1);
+loop();
+</script>
+</body>
+</html>
